@@ -1,7 +1,24 @@
-
 import type { LanguagePreference } from '../i18n/languages';
 
 export type VideoUploadMode = 'file' | 'media';
+
+export type TelegramStorageDestinationType =
+  | 'channel'
+  | 'group'
+  | 'saved_messages';
+
+export interface TelegramStorageDestination {
+  type: TelegramStorageDestinationType;
+  /** Telegram peer ID resolved and verified by the native Telegram client. */
+  peerId: number | null;
+  /** Original username, t.me link, or numeric ID entered by the user. */
+  input: string;
+  /** Display name returned by Telegram during verification. */
+  title: string;
+  /** True only after the native client confirms access and posting permission. */
+  verified: boolean;
+  verifiedAt: number | null;
+}
 
 export interface BandwidthWindow {
   days: number[];
@@ -32,6 +49,7 @@ export interface Settings {
   supporterPromptLastShownAt: number;
   driveTourSeen: boolean;
   vaultRecoveryDrillCompleted: boolean;
+  /** Vault the completed drill was run against; empty for drills recorded before 4.0. */
   vaultRecoveryDrillVaultId: string;
   webdavPermissionExplained: boolean;
   restPermissionExplained: boolean;
@@ -85,8 +103,11 @@ export interface Settings {
   androidPlaybackSpeed: number;
   androidMediaCacheMaxGb: number;
 
-  /** Default upload destination, keyed by the connected Telegram account ID. */
-  telegramStorageDestinations: Record<string, number>;
+  /**
+   * Per-account Telegram storage destinations.
+   * A destination must be verified before it can be used for uploads.
+   */
+  telegramStorageDestinations: Record<string, TelegramStorageDestination>;
 }
 
 export type Theme = 'light' | 'dark';
