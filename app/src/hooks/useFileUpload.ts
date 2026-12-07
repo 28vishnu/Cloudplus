@@ -1,3 +1,4 @@
+
 import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { invoke } from '@tauri-apps/api/core';
@@ -56,6 +57,15 @@ interface RemoteProgressPayload {
     total_bytes: number;
 }
 
+type UploadDestination =
+    | {
+          allowed: true;
+          folderId: number | null;
+      }
+    | {
+          allowed: false;
+      };
+
 export function useFileUpload(
     activeFolderId: number | null,
     store: Store | null,
@@ -82,18 +92,59 @@ export function useFileUpload(
         if (!isCurrent()) throw new Error('ACCOUNT_CHANGED');
     };
 
-    // A configured Telegram channel overrides the currently browsed folder for uploads.
-    // Optional access keeps older persisted settings compatible during migration.
-    const storageDestinations = (settings as typeof settings & {
-        telegramStorageDestinations?: Record<string, number>;
-    }).telegramStorageDestinations;
+    // Resolve the configured destination for the current Telegram account.
+    // A verified Saved Messages choice is intentionally represented by null.
+    const storageDestination = ownerId
+        ? settings.telegramStorageDestinations?.[ownerId]
+        : undefined;
 
-    const storageDestinationId = ownerId
-        ? storageDestinations?.[ownerId] ?? null
-        : null;
+    const getUploadDestination = (
+        requestedFolderId: number | null,
+    ): UploadDestination => {
+        if (storageDestination) {
+            // Never silently fall back when a saved destination is unverified.
+            if (!storageDestination.verified) {
+                return { allowed: false };
+            }
 
-    const getUploadDestination = (requestedFolderId: number | null): number | null =>
-        storageDestinationId ?? requestedFolderId;
+            if (storageDestination.type === 'saved_messages') {
+                return {
+                    allowed: true,
+                    folderId: null,
+                };
+            }
+
+            if (
+                (storageDestination.type === 'channel' ||
+                    storageDestination.type === 'group') &&
+                typeof storageDestination.peerId === 'number'
+            ) {
+                return {
+                    allowed: true,
+                    folderId: storageDestination.peerId,
+                };
+            }
+
+            return { allowed: false };
+        }
+
+        // Without a configured default destination, only allow uploads into
+        // an explicitly opened folder. A root-level null must not silently
+        // become Saved Messages.
+        if (requestedFolderId !== null) {
+            return {
+                allowed: true,
+                folderId: requestedFolderId,
+            };
+        }
+
+        return { allowed: false };
+    };
+
+    const getDestinationError = () =>
+        storageDestination
+            ? 'Your Telegram storage destination is not verified. Please configure and verify it in Settings.'
+            : 'Choose a Telegram storage channel in Settings or open a destination folder before uploading.';
 
     const [uploadQueue, setUploadQueue] = useState<QueueItem[]>([]);
     const [initialized, setInitialized] = useState(false);
@@ -109,8 +160,8 @@ export function useFileUpload(
     const startingItemsRef = useRef<Set<string>>(new Set());
     const uploadQueueRef = useRef(uploadQueue);
     const androidNetworkAvailableRef = useRef(androidNetworkAvailable);
-    const desktopRevisionsRef = useRef>(new Map());
-    const desktopStatusesRef = useRef>(new Map());
+    const desktopRevisionsRef = useRef<Map<string, number>>(new Map());
+    const desktopStatusesRef = useRef<Map<string, string>>(new Map());
 
     uploadQueueRef.current = uploadQueue;
     androidNetworkAvailableRef.current = androidNetworkAvailable;
@@ -174,13 +225,18 @@ export function useFileUpload(
                 queue.map((item) => {
                     if (
                         item.ownerId === ownerId ||
-                        !['uploading', 'downloading', 'encrypting', 'verifying'].includes(item.status)
+                        !['uploading', 'downloading', 'encrypting', 'verifying'].includes(
+                            item.status,
+                        )
                     ) {
                         return item;
                     }
 
                     pausedRef.current.add(item.id);
-                    void invoke('cmd_cancel_transfer', { transferId: item.id }).catch(() => undefined);
+
+                    void invoke('cmd_cancel_transfer', {
+                        transferId: item.id,
+                    }).catch(() => undefined);
 
                     return {
                         ...item,
@@ -190,6 +246,7 @@ export function useFileUpload(
                     };
                 }),
             );
+
             return;
         }
 
@@ -231,23 +288,36 @@ export function useFileUpload(
 
             setUploadQueue((queue) =>
                 queue.some((candidate) => candidate.id === item.id)
-                    ? queue.map((candidate) => (candidate.id === item.id ? item : candidate))
+                    ? queue.map((candidate) =>
+                          candidate.id === item.id ? item : candidate,
+                      )
                     : [...queue, item],
             );
 
             if (notifyTransition && previousStatus !== job.status) {
                 if (job.origin) {
                     if (job.status === 'completed') {
-                        void invalidateFolderFileQueries(queryClient, job.folderId, job.ownerId);
+                        void invalidateFolderFileQueries(
+                            queryClient,
+                            job.folderId,
+                            job.ownerId,
+                        );
                     }
                 } else if (job.status === 'completed') {
                     triggerHaptic('success');
-                    void invalidateFolderFileQueries(queryClient, job.folderId, job.ownerId);
+
+                    void invalidateFolderFileQueries(
+                        queryClient,
+                        job.folderId,
+                        job.ownerId,
+                    );
                 } else if (job.status === 'failed') {
                     toast.error(
                         i18n.t('transfer_copy.upload_failed', {
                             name: job.filename,
-                            error: job.error || i18n.t('transfer_copy.unknown_error'),
+                            error:
+                                job.error ||
+                                i18n.t('transfer_copy.unknown_error'),
                         }),
                     );
                 } else if (job.status === 'waiting_for_unlock') {
@@ -264,7 +334,9 @@ export function useFileUpload(
                 desktopRevisionsRef.current.delete(id);
                 desktopStatusesRef.current.delete(id);
 
-                setUploadQueue((queue) => queue.filter((item) => item.id !== id));
+                setUploadQueue((queue) =>
+                    queue.filter((item) => item.id !== id),
+                );
             },
         )
             .then(async (listener) => {
@@ -281,7 +353,11 @@ export function useFileUpload(
             .catch((error) => {
                 if (disposed || !isCurrent()) return;
 
-                console.error('[Upload] Could not attach to the desktop transfer engine:', error);
+                console.error(
+                    '[Upload] Could not attach to the desktop transfer engine:',
+                    error,
+                );
+
                 toast.error(i18n.t('transfer_copy.queue_load_error'));
             });
 
@@ -293,7 +369,12 @@ export function useFileUpload(
 
     // Initialize & restore persisted upload queue
     useEffect(() => {
-        if (!store || initialized || initializingRef.current || (!isAndroidPlatform && !ownerId)) {
+        if (
+            !store ||
+            initialized ||
+            initializingRef.current ||
+            (!isAndroidPlatform && !ownerId)
+        ) {
             return;
         }
 
@@ -303,10 +384,15 @@ export function useFileUpload(
             void store
                 .get<QueueItem[]>('uploadQueue')
                 .then(async (saved) => {
-                    const pending = saved ? restoreUploadQueue(saved, false) : [];
+                    const pending = saved
+                        ? restoreUploadQueue(saved, false)
+                        : [];
 
                     if (pending.length > 0) {
-                        await enqueueDesktopTransfers(pending.map(uploadItemToTransferRequest));
+                        await enqueueDesktopTransfers(
+                            pending.map(uploadItemToTransferRequest),
+                        );
+
                         await store.set('uploadQueue', []);
                         await store.save();
 
@@ -320,7 +406,11 @@ export function useFileUpload(
                     setInitialized(true);
                 })
                 .catch((error) => {
-                    console.error('[Upload] Could not migrate the desktop recovery queue:', error);
+                    console.error(
+                        '[Upload] Could not migrate the desktop recovery queue:',
+                        error,
+                    );
+
                     toast.error(i18n.t('transfer_copy.upload_migrate_failed'));
                     setInitialized(true);
                 });
@@ -332,18 +422,26 @@ export function useFileUpload(
             .get<QueueItem[]>('uploadQueue')
             .then((saved) => {
                 if (saved && saved.length > 0) {
-                    const pending = restoreUploadQueue(saved, isAndroidPlatform);
+                    const pending = restoreUploadQueue(
+                        saved,
+                        isAndroidPlatform,
+                    );
 
                     if (pending.length > 0) {
                         setUploadQueue((previous) => [
                             ...pending.filter(
-                                (item) => !previous.some((existing) => existing.id === item.id),
+                                (item) =>
+                                    !previous.some(
+                                        (existing) => existing.id === item.id,
+                                    ),
                             ),
                             ...previous,
                         ]);
 
                         const visibleCount = pending.filter(
-                            (item) => ownerRef.current && item.ownerId === ownerRef.current,
+                            (item) =>
+                                ownerRef.current &&
+                                item.ownerId === ownerRef.current,
                         ).length;
 
                         if (visibleCount) {
@@ -361,7 +459,11 @@ export function useFileUpload(
             .catch((error) => {
                 initializingRef.current = false;
                 persistenceHealthyRef.current = false;
-                console.error('[Upload] Could not restore the saved queue:', error);
+
+                console.error(
+                    '[Upload] Could not restore the saved queue:',
+                    error,
+                );
             });
     }, [store, initialized, ownerId]);
 
@@ -369,7 +471,10 @@ export function useFileUpload(
     useEffect(() => {
         if (!isAndroidPlatform || !store || !initialized) return;
 
-        const pending = serializeUploadQueue(uploadQueue, isAndroidPlatform);
+        const pending = serializeUploadQueue(
+            uploadQueue,
+            isAndroidPlatform,
+        );
 
         persistenceChainRef.current = persistenceChainRef.current
             .catch(() => undefined)
@@ -380,7 +485,11 @@ export function useFileUpload(
             })
             .catch((error) => {
                 persistenceHealthyRef.current = false;
-                console.error('[Upload] Could not persist the recovery queue:', error);
+
+                console.error(
+                    '[Upload] Could not persist the recovery queue:',
+                    error,
+                );
             });
     }, [store, uploadQueue, initialized]);
 
@@ -392,9 +501,15 @@ export function useFileUpload(
             settings.maxConcurrentUploads || 1,
             settings.maxConcurrentDownloads || 1,
         ).catch((error) => {
-            console.error('[Transfer] Could not update concurrency limits:', error);
+            console.error(
+                '[Transfer] Could not update concurrency limits:',
+                error,
+            );
         });
-    }, [settings.maxConcurrentDownloads, settings.maxConcurrentUploads]);
+    }, [
+        settings.maxConcurrentDownloads,
+        settings.maxConcurrentUploads,
+    ]);
 
     // Handle Android network availability changes
     useEffect(() => {
@@ -414,7 +529,10 @@ export function useFileUpload(
                 const next = queue.map((item) => {
                     if (!ownsItem(item)) return item;
 
-                    if (item.status !== 'pending' && !activeStatuses.includes(item.status)) {
+                    if (
+                        item.status !== 'pending' &&
+                        !activeStatuses.includes(item.status)
+                    ) {
                         return item;
                     }
 
@@ -422,6 +540,7 @@ export function useFileUpload(
 
                     if (activeStatuses.includes(item.status)) {
                         networkPausedRef.current.add(item.id);
+
                         void invoke('cmd_cancel_transfer', {
                             transferId: item.id,
                         }).catch(() => undefined);
@@ -441,32 +560,53 @@ export function useFileUpload(
         }
 
         setUploadQueue((queue) =>
-            queue.some((item) => ownsItem(item) && item.status === 'waiting_for_network')
+            queue.some(
+                (item) =>
+                    ownsItem(item) &&
+                    item.status === 'waiting_for_network',
+            )
                 ? queue.map((item) =>
-                      ownsItem(item) && item.status === 'waiting_for_network'
-                          ? { ...item, status: 'pending' as const, error: undefined }
+                      ownsItem(item) &&
+                      item.status === 'waiting_for_network'
+                          ? {
+                                ...item,
+                                status: 'pending' as const,
+                                error: undefined,
+                            }
                           : item,
                   )
                 : queue,
         );
-    }, [androidNetworkAvailable, androidWaitingReason, initialized, ownerId]);
+    }, [
+        androidNetworkAvailable,
+        androidWaitingReason,
+        initialized,
+        ownerId,
+    ]);
 
     // Process up to maxConcurrentUploads in parallel on Android
     useEffect(() => {
-        if (!isAndroidPlatform || !androidNetworkAvailable || !store || !initialized) {
+        if (
+            !isAndroidPlatform ||
+            !androidNetworkAvailable ||
+            !store ||
+            !initialized
+        ) {
             return;
         }
 
         const maxConcurrent = settings.maxConcurrentUploads || 1;
         const available = maxConcurrent - activeCountRef.current;
+
         if (available <= 0) return;
 
         const pendingItems = uploadQueue
-            .filter((i) => ownsItem(i) && i.status === 'pending')
+            .filter((item) => ownsItem(item) && item.status === 'pending')
             .slice(0, available);
 
         for (const item of pendingItems) {
             if (startingItemsRef.current.has(item.id)) continue;
+
             startingItemsRef.current.add(item.id);
 
             void (async () => {
@@ -492,18 +632,24 @@ export function useFileUpload(
                                 ? {
                                       ...candidate,
                                       status: 'error',
-                                      error: 'Could not save this upload for background recovery. Retry after reopening the app.',
+                                      error:
+                                          'Could not save this upload for background recovery. Retry after reopening the app.',
                                   }
                                 : candidate,
                         ),
                     );
+
                     return;
                 }
 
                 await processItem(current);
             })().finally(() => {
                 startingItemsRef.current.delete(item.id);
-                if (!isCurrent() && ownerRef.current === item.ownerId) {
+
+                if (
+                    !isCurrent() &&
+                    ownerRef.current === item.ownerId
+                ) {
                     setUploadQueue((queue) => [...queue]);
                 }
             });
@@ -519,36 +665,61 @@ export function useFileUpload(
 
     const enqueueUploadItems = async (items: QueueItem[]) => {
         if (items.length === 0) return;
-        if (!isCurrent() || items.some((item) => !ownsItem(item))) {
+
+        if (
+            !isCurrent() ||
+            items.some((item) => !ownsItem(item))
+        ) {
             throw new Error('ACCOUNT_CHANGED');
         }
 
         if (isAndroidPlatform) {
-            setUploadQueue((previous) => (isCurrent() ? [...previous, ...items] : previous));
+            setUploadQueue((previous) =>
+                isCurrent() ? [...previous, ...items] : previous,
+            );
+
             return;
         }
 
-        const jobs = await enqueueDesktopTransfers(items.map(uploadItemToTransferRequest));
+        const jobs = await enqueueDesktopTransfers(
+            items.map(uploadItemToTransferRequest),
+        );
 
         setUploadQueue((previous) => {
-            if (!isCurrent() || ownerRef.current !== ownerId) return previous;
+            if (!isCurrent() || ownerRef.current !== ownerId) {
+                return previous;
+            }
 
             const currentJobs = jobs.filter((job) => {
                 if (!ownerId || job.ownerId !== ownerId) return false;
 
-                const knownRevision = desktopRevisionsRef.current.get(job.id) || 0;
+                const knownRevision =
+                    desktopRevisionsRef.current.get(job.id) || 0;
+
                 return job.revision >= knownRevision;
             });
 
             const incoming = new Map(
-                currentJobs.map((job) => [job.id, transferJobToUploadItem(job)]),
+                currentJobs.map((job) => [
+                    job.id,
+                    transferJobToUploadItem(job),
+                ]),
             );
 
-            const next = previous.map((item) => incoming.get(item.id) || item);
-            const known = new Set(previous.map((item) => item.id));
+            const next = previous.map(
+                (item) => incoming.get(item.id) || item,
+            );
+
+            const known = new Set(
+                previous.map((item) => item.id),
+            );
 
             for (const job of currentJobs) {
-                desktopRevisionsRef.current.set(job.id, job.revision);
+                desktopRevisionsRef.current.set(
+                    job.id,
+                    job.revision,
+                );
+
                 if (!known.has(job.id)) {
                     next.push(transferJobToUploadItem(job));
                 }
@@ -561,7 +732,9 @@ export function useFileUpload(
     const cleanupResumableSource = async (item: QueueItem) => {
         if (item.tempZipPath) {
             try {
-                await invoke('cmd_delete_temp_zip', { path: item.tempZipPath });
+                await invoke('cmd_delete_temp_zip', {
+                    path: item.tempZipPath,
+                });
             } catch {
                 // Best-effort cleanup
             }
@@ -578,6 +751,7 @@ export function useFileUpload(
         if (!ownsItem(item)) return;
 
         runningItemsRef.current.set(item.id, isCurrent);
+
         let keepTemporaryFileForResume = false;
 
         const protection: UploadProtectionIntent = item.protection ?? {
@@ -586,7 +760,8 @@ export function useFileUpload(
         };
 
         if (
-            (protection.mode === 'passphrase' || protection.mode === 'vault_and_passphrase') &&
+            (protection.mode === 'passphrase' ||
+                protection.mode === 'vault_and_passphrase') &&
             !protection.promptToken
         ) {
             setUploadQueue((queue) =>
@@ -608,11 +783,19 @@ export function useFileUpload(
 
         activeCountRef.current++;
 
-        const initialStatus = item.url ? 'downloading' : 'uploading';
+        const initialStatus = item.url
+            ? 'downloading'
+            : 'uploading';
 
         setUploadQueue((queue) =>
             queue.map((i) =>
-                i.id === item.id ? { ...i, status: initialStatus, progress: 0 } : i,
+                i.id === item.id
+                    ? {
+                          ...i,
+                          status: initialStatus,
+                          progress: 0,
+                      }
+                    : i,
             ),
         );
 
@@ -626,7 +809,8 @@ export function useFileUpload(
                     protectionMode: protection.mode,
                     promptToken: protection.promptToken,
                     protectMetadata:
-                        protection.protectMetadata ?? settings.encryptionProtectMetadata,
+                        protection.protectMetadata ??
+                        settings.encryptionProtectMetadata,
                     videoUploadMode: item.videoUploadMode ?? 'file',
                 });
             } else {
@@ -638,15 +822,16 @@ export function useFileUpload(
                     protectionMode: protection.mode,
                     promptToken: protection.promptToken,
                     protectMetadata:
-                        protection.protectMetadata ?? settings.encryptionProtectMetadata,
+                        protection.protectMetadata ??
+                        settings.encryptionProtectMetadata,
                     videoUploadMode: item.videoUploadMode ?? 'file',
                 });
             }
 
             if (!isCurrent()) return;
 
-            // A resolved backend invocation means the upload completed even if
-            // a late pause request raced with its final bytes.
+            // A resolved backend invocation means the upload completed even
+            // if a late pause request raced with its final bytes.
             pausedRef.current.delete(item.id);
             networkPausedRef.current.delete(item.id);
 
@@ -655,13 +840,23 @@ export function useFileUpload(
             } else {
                 setUploadQueue((queue) =>
                     queue.map((i) =>
-                        i.id === item.id ? { ...i, status: 'success', progress: 100 } : i,
+                        i.id === item.id
+                            ? {
+                                  ...i,
+                                  status: 'success',
+                                  progress: 100,
+                              }
+                            : i,
                     ),
                 );
 
                 triggerHaptic('success');
 
-                void invalidateFolderFileQueries(queryClient, item.folderId, item.ownerId);
+                void invalidateFolderFileQueries(
+                    queryClient,
+                    item.folderId,
+                    item.ownerId,
+                );
             }
 
             if (!keepTemporaryFileForResume) {
@@ -682,7 +877,12 @@ export function useFileUpload(
                 if (errMsg.includes('Transfer cancelled')) {
                     setUploadQueue((queue) =>
                         queue.map((i) =>
-                            i.id === item.id ? { ...i, status: 'cancelled' } : i,
+                            i.id === item.id
+                                ? {
+                                      ...i,
+                                      status: 'cancelled',
+                                  }
+                                : i,
                         ),
                     );
                 } else if (
@@ -701,14 +901,19 @@ export function useFileUpload(
                                       status: 'waiting_for_unlock',
                                       error: errMsg,
                                       protection: i.protection
-                                          ? { ...i.protection, promptToken: undefined }
+                                          ? {
+                                                ...i.protection,
+                                                promptToken: undefined,
+                                            }
                                           : protection,
                                   }
                                 : i,
                         ),
                     );
 
-                    toast.warning(t('settings.encryption_mode_passphrase'));
+                    toast.warning(
+                        t('settings.encryption_mode_passphrase'),
+                    );
                 } else if (
                     errMsg.includes('FILE_TOO_BIG') ||
                     errMsg.includes('too large') ||
@@ -716,14 +921,23 @@ export function useFileUpload(
                 ) {
                     setUploadQueue((queue) =>
                         queue.map((i) =>
-                            i.id === item.id ? { ...i, status: 'error', error: errMsg } : i,
+                            i.id === item.id
+                                ? {
+                                      ...i,
+                                      status: 'error',
+                                      error: errMsg,
+                                  }
+                                : i,
                         ),
                     );
 
                     toast.error(
                         'Upload failed: Telegram has a 2 GB file size limit. Try splitting large folders.',
                     );
-                } else if (isAndroidPlatform && isTransientNetworkError(errMsg)) {
+                } else if (
+                    isAndroidPlatform &&
+                    isTransientNetworkError(errMsg)
+                ) {
                     keepTemporaryFileForResume = true;
 
                     setUploadQueue((queue) =>
@@ -732,7 +946,8 @@ export function useFileUpload(
                                 ? {
                                       ...i,
                                       status: 'waiting_for_network',
-                                      error: 'Waiting for a stable network connection',
+                                      error:
+                                          'Waiting for a stable network connection',
                                   }
                                 : i,
                         ),
@@ -746,7 +961,13 @@ export function useFileUpload(
 
                     setUploadQueue((queue) =>
                         queue.map((i) =>
-                            i.id === item.id ? { ...i, status: 'error', error: errMsg } : i,
+                            i.id === item.id
+                                ? {
+                                      ...i,
+                                      status: 'error',
+                                      error: errMsg,
+                                  }
+                                : i,
                         ),
                     );
 
@@ -793,8 +1014,14 @@ export function useFileUpload(
             protectMetadata: settings.encryptionProtectMetadata,
         };
 
-        if (mode !== 'passphrase' && mode !== 'vault_and_passphrase') {
-            return Array.from({ length: count }, () => ({ ...base }));
+        if (
+            mode !== 'passphrase' &&
+            mode !== 'vault_and_passphrase'
+        ) {
+            return Array.from(
+                { length: count },
+                () => ({ ...base }),
+            );
         }
 
         const accepted = await confirm({
@@ -804,6 +1031,7 @@ export function useFileUpload(
         });
 
         if (!accepted) return null;
+
         requireCurrent();
 
         const passphrase = await promptSecret({
@@ -814,12 +1042,18 @@ export function useFileUpload(
         });
 
         if (!passphrase) return null;
+
         requireCurrent();
 
         try {
             const tokens = await Promise.all(
-                Array.from({ length: count }, () =>
-                    invoke<number>('cmd_stage_file_passphrase', { passphrase }),
+                Array.from(
+                    { length: count },
+                    () =>
+                        invoke<number>(
+                            'cmd_stage_file_passphrase',
+                            { passphrase },
+                        ),
                 ),
             );
 
@@ -831,7 +1065,11 @@ export function useFileUpload(
             }));
         } catch (error) {
             requireCurrent();
-            toast.error(`Could not prepare encrypted upload: ${String(error)}`);
+
+            toast.error(
+                `Could not prepare encrypted upload: ${String(error)}`,
+            );
+
             return null;
         }
     };
@@ -841,9 +1079,11 @@ export function useFileUpload(
     ): Promise<UploadProtectionIntent[] | null> => {
         requireCurrent();
 
-        const choice: UploadChoice | null = await chooseUploadProtection(count);
+        const choice: UploadChoice | null =
+            await chooseUploadProtection(count);
 
         requireCurrent();
+
         if (!choice) return null;
 
         if (choice === 'store') {
@@ -855,7 +1095,10 @@ export function useFileUpload(
                 ? 'vault'
                 : settings.encryptionDefaultMode;
 
-        return stageProtectionForFiles(count, protectedMode);
+        return stageProtectionForFiles(
+            count,
+            protectedMode,
+        );
     };
 
     const queueFiles = async (
@@ -866,6 +1109,7 @@ export function useFileUpload(
         requireCurrent();
 
         const validPaths = paths.filter((path) => Boolean(path));
+
         if (validPaths.length === 0) return 0;
 
         if (!ownerId) {
@@ -873,19 +1117,20 @@ export function useFileUpload(
             return 0;
         }
 
-        // A configured Telegram storage channel takes priority over the
-        // currently browsed folder. Otherwise, use the selected folder.
-        const uploadDestinationId = getUploadDestination(destinationFolderId);
+        const destination = getUploadDestination(
+            destinationFolderId,
+        );
 
-        if (uploadDestinationId === null) {
-            toast.error(
-                'Choose a Telegram storage channel or open a destination folder before uploading.',
-            );
+        if (!destination.allowed) {
+            toast.error(getDestinationError());
             return 0;
         }
 
+        const uploadDestinationId = destination.folderId;
+
         const protection =
-            protectionIntents ?? (await chooseAndStageProtection(validPaths.length));
+            protectionIntents ??
+            (await chooseAndStageProtection(validPaths.length));
 
         requireCurrent();
 
@@ -901,7 +1146,10 @@ export function useFileUpload(
             folderId: uploadDestinationId,
             ownerId,
             protection: protection[index],
-            videoUploadMode: effectiveVideoUploadMode(path, settings.videoUploadMode),
+            videoUploadMode: effectiveVideoUploadMode(
+                path,
+                settings.videoUploadMode,
+            ),
         }));
 
         try {
@@ -909,7 +1157,11 @@ export function useFileUpload(
             return items.length;
         } catch (error) {
             requireCurrent();
-            toast.error(`Could not queue uploads: ${userFacingError(error)}`);
+
+            toast.error(
+                `Could not queue uploads: ${userFacingError(error)}`,
+            );
+
             return 0;
         }
     };
@@ -929,12 +1181,21 @@ export function useFileUpload(
 
             if (!selected) return 0;
 
-            const paths = Array.isArray(selected) ? selected : [selected];
+            const paths = Array.isArray(selected)
+                ? selected
+                : [selected];
 
-            return await queueFiles(paths, destinationFolderId);
+            return await queueFiles(
+                paths,
+                destinationFolderId,
+            );
         } catch (error) {
             requireCurrent();
-            toast.error(`Could not select files: ${userFacingError(error)}`);
+
+            toast.error(
+                `Could not select files: ${userFacingError(error)}`,
+            );
+
             return 0;
         }
     };
@@ -946,15 +1207,25 @@ export function useFileUpload(
         requireCurrent();
 
         const paths = result.paths
-            .filter((item: DroppedPathValidation) => item.valid)
-            .map((item: DroppedPathValidation) => item.path);
+            .filter(
+                (item: DroppedPathValidation) => item.valid,
+            )
+            .map(
+                (item: DroppedPathValidation) => item.path,
+            );
 
         if (paths.length === 0) {
-            toast.error('No valid files were found in the dropped items.');
+            toast.error(
+                'No valid files were found in the dropped items.',
+            );
+
             return 0;
         }
 
-        return queueFiles(paths, destinationFolderId);
+        return queueFiles(
+            paths,
+            destinationFolderId,
+        );
     };
 
     const handleFolderUpload = async (
@@ -963,18 +1234,23 @@ export function useFileUpload(
         requireCurrent();
 
         if (!ownerId) {
-            toast.error('Please sign in before uploading folders.');
-            return 0;
-        }
-
-        const uploadDestinationId = getUploadDestination(destinationFolderId);
-
-        if (uploadDestinationId === null) {
             toast.error(
-                'Choose a Telegram storage channel or open a destination folder before uploading.',
+                'Please sign in before uploading folders.',
             );
+
             return 0;
         }
+
+        const destination = getUploadDestination(
+            destinationFolderId,
+        );
+
+        if (!destination.allowed) {
+            toast.error(getDestinationError());
+            return 0;
+        }
+
+        const uploadDestinationId = destination.folderId;
 
         try {
             const selected = await open({
@@ -986,10 +1262,14 @@ export function useFileUpload(
 
             if (!selected) return 0;
 
-            const folders = Array.isArray(selected) ? selected : [selected];
+            const folders = Array.isArray(selected)
+                ? selected
+                : [selected];
+
             if (folders.length === 0) return 0;
 
-            const protection = await chooseAndStageProtection(folders.length);
+            const protection =
+                await chooseAndStageProtection(folders.length);
 
             requireCurrent();
 
@@ -997,15 +1277,24 @@ export function useFileUpload(
 
             const items: QueueItem[] = [];
 
-            for (let index = 0; index < folders.length; index++) {
+            for (
+                let index = 0;
+                index < folders.length;
+                index++
+            ) {
                 const folderPath = folders[index];
+
                 const folderName =
-                    folderPath.split(/[\\/]/).filter(Boolean).pop() || folderPath;
+                    folderPath
+                        .split(/[\\/]/)
+                        .filter(Boolean)
+                        .pop() || folderPath;
 
                 try {
-                    const zipPath = await invoke<string>('cmd_create_folder_zip', {
-                        path: folderPath,
-                    });
+                    const zipPath = await invoke<string>(
+                        'cmd_create_folder_zip',
+                        { path: folderPath },
+                    );
 
                     requireCurrent();
 
@@ -1039,14 +1328,25 @@ export function useFileUpload(
             } catch (error) {
                 requireCurrent();
 
-                await Promise.all(items.map((item) => cleanupResumableSource(item)));
+                await Promise.all(
+                    items.map((item) =>
+                        cleanupResumableSource(item),
+                    ),
+                );
 
-                toast.error(`Could not queue folders: ${userFacingError(error)}`);
+                toast.error(
+                    `Could not queue folders: ${userFacingError(error)}`,
+                );
+
                 return 0;
             }
         } catch (error) {
             requireCurrent();
-            toast.error(`Folder upload failed: ${userFacingError(error)}`);
+
+            toast.error(
+                `Folder upload failed: ${userFacingError(error)}`,
+            );
+
             return 0;
         }
     };
@@ -1054,7 +1354,9 @@ export function useFileUpload(
     const cancelUpload = async (id: string) => {
         requireCurrent();
 
-        const item = uploadQueueRef.current.find((candidate) => candidate.id === id);
+        const item = uploadQueueRef.current.find(
+            (candidate) => candidate.id === id,
+        );
 
         if (!item || !ownsItem(item)) return;
 
@@ -1066,7 +1368,9 @@ export function useFileUpload(
             if (!isAndroidPlatform) {
                 await transferItemAction(id, 'cancel');
             } else {
-                await invoke('cmd_cancel_transfer', { transferId: id });
+                await invoke('cmd_cancel_transfer', {
+                    transferId: id,
+                });
             }
 
             requireCurrent();
@@ -1074,7 +1378,11 @@ export function useFileUpload(
             setUploadQueue((queue) =>
                 queue.map((candidate) =>
                     candidate.id === id
-                        ? { ...candidate, status: 'cancelled', progress: 0 }
+                        ? {
+                              ...candidate,
+                              status: 'cancelled',
+                              progress: 0,
+                          }
                         : candidate,
                 ),
             );
@@ -1085,14 +1393,18 @@ export function useFileUpload(
 
             cancelledRef.current.delete(id);
 
-            toast.error(`Could not cancel upload: ${userFacingError(error)}`);
+            toast.error(
+                `Could not cancel upload: ${userFacingError(error)}`,
+            );
         }
     };
 
     const pauseUpload = async (id: string) => {
         requireCurrent();
 
-        const item = uploadQueueRef.current.find((candidate) => candidate.id === id);
+        const item = uploadQueueRef.current.find(
+            (candidate) => candidate.id === id,
+        );
 
         if (!item || !ownsItem(item)) return;
 
@@ -1104,7 +1416,9 @@ export function useFileUpload(
 
             pausedRef.current.add(id);
 
-            await invoke('cmd_cancel_transfer', { transferId: id });
+            await invoke('cmd_cancel_transfer', {
+                transferId: id,
+            });
 
             requireCurrent();
 
@@ -1122,16 +1436,21 @@ export function useFileUpload(
             );
         } catch (error) {
             requireCurrent();
+
             pausedRef.current.delete(id);
 
-            toast.error(`Could not pause upload: ${userFacingError(error)}`);
+            toast.error(
+                `Could not pause upload: ${userFacingError(error)}`,
+            );
         }
     };
 
     const resumeUpload = async (id: string) => {
         requireCurrent();
 
-        const item = uploadQueueRef.current.find((candidate) => candidate.id === id);
+        const item = uploadQueueRef.current.find(
+            (candidate) => candidate.id === id,
+        );
 
         if (!item || !ownsItem(item)) return;
 
@@ -1146,7 +1465,8 @@ export function useFileUpload(
         }
 
         if (item.status === 'waiting_for_unlock') {
-            const protection = await chooseAndStageProtection(1);
+            const protection =
+                await chooseAndStageProtection(1);
 
             requireCurrent();
 
@@ -1174,7 +1494,11 @@ export function useFileUpload(
                 return;
             } catch (error) {
                 requireCurrent();
-                toast.error(`Could not resume upload: ${userFacingError(error)}`);
+
+                toast.error(
+                    `Could not resume upload: ${userFacingError(error)}`,
+                );
+
                 return;
             }
         }
@@ -1202,13 +1526,18 @@ export function useFileUpload(
         try {
             if (!isAndroidPlatform) {
                 await clearTerminalTransfers('upload');
+
                 requireCurrent();
 
                 setUploadQueue((queue) =>
                     queue.filter(
                         (item) =>
                             !ownsItem(item) ||
-                            !['success', 'cancelled', 'error'].includes(item.status),
+                            ![
+                                'success',
+                                'cancelled',
+                                'error',
+                            ].includes(item.status),
                     ),
                 );
 
@@ -1219,19 +1548,28 @@ export function useFileUpload(
                 queue.filter(
                     (item) =>
                         !ownsItem(item) ||
-                        !['success', 'cancelled', 'error'].includes(item.status),
+                        ![
+                            'success',
+                            'cancelled',
+                            'error',
+                        ].includes(item.status),
                 ),
             );
         } catch (error) {
             requireCurrent();
-            toast.error(`Could not clear completed uploads: ${userFacingError(error)}`);
+
+            toast.error(
+                `Could not clear completed uploads: ${userFacingError(error)}`,
+            );
         }
     };
 
     const retryUpload = async (id: string) => {
         requireCurrent();
 
-        const item = uploadQueueRef.current.find((candidate) => candidate.id === id);
+        const item = uploadQueueRef.current.find(
+            (candidate) => candidate.id === id,
+        );
 
         if (!item || !ownsItem(item)) return;
 
@@ -1241,12 +1579,21 @@ export function useFileUpload(
                 return;
             } catch (error) {
                 requireCurrent();
-                toast.error(`Could not retry upload: ${userFacingError(error)}`);
+
+                toast.error(
+                    `Could not retry upload: ${userFacingError(error)}`,
+                );
+
                 return;
             }
         }
 
-        if (item.status !== 'error' && item.status !== 'cancelled') return;
+        if (
+            item.status !== 'error' &&
+            item.status !== 'cancelled'
+        ) {
+            return;
+        }
 
         cancelledRef.current.delete(id);
         pausedRef.current.delete(id);
@@ -1280,7 +1627,10 @@ export function useFileUpload(
         }
 
         if (!ownerId) {
-            toast.error('Please sign in before uploading from a URL.');
+            toast.error(
+                'Please sign in before uploading from a URL.',
+            );
+
             return 0;
         }
 
@@ -1289,31 +1639,42 @@ export function useFileUpload(
         try {
             parsedUrl = new URL(trimmedUrl);
 
-            if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-                throw new Error('Only HTTP and HTTPS URLs are supported.');
+            if (
+                !['http:', 'https:'].includes(
+                    parsedUrl.protocol,
+                )
+            ) {
+                throw new Error(
+                    'Only HTTP and HTTPS URLs are supported.',
+                );
             }
         } catch (error) {
             toast.error(userFacingError(error));
             return 0;
         }
 
-        const uploadDestinationId = getUploadDestination(destinationFolderId);
+        const destination = getUploadDestination(
+            destinationFolderId,
+        );
 
-        if (uploadDestinationId === null) {
-            toast.error(
-                'Choose a Telegram storage channel or open a destination folder before uploading.',
-            );
+        if (!destination.allowed) {
+            toast.error(getDestinationError());
             return 0;
         }
 
-        const protection = await chooseAndStageProtection(1);
+        const uploadDestinationId = destination.folderId;
+
+        const protection =
+            await chooseAndStageProtection(1);
 
         requireCurrent();
 
         if (!protection?.[0]) return 0;
 
         const filename =
-            decodeURIComponent(parsedUrl.pathname.split('/').pop() || '') ||
+            decodeURIComponent(
+                parsedUrl.pathname.split('/').pop() || '',
+            ) ||
             parsedUrl.hostname ||
             'download';
 
@@ -1328,7 +1689,10 @@ export function useFileUpload(
             ownerId,
             url: trimmedUrl,
             protection: protection[0],
-            videoUploadMode: effectiveVideoUploadMode(filename, settings.videoUploadMode),
+            videoUploadMode: effectiveVideoUploadMode(
+                filename,
+                settings.videoUploadMode,
+            ),
         };
 
         try {
@@ -1336,13 +1700,19 @@ export function useFileUpload(
             return 1;
         } catch (error) {
             requireCurrent();
-            toast.error(`Could not queue URL upload: ${userFacingError(error)}`);
+
+            toast.error(
+                `Could not queue URL upload: ${userFacingError(error)}`,
+            );
+
             return 0;
         }
     };
 
     return {
-        uploadQueue: uploadQueue.filter((item) => ownsItem(item)),
+        uploadQueue: uploadQueue.filter((item) =>
+            ownsItem(item),
+        ),
         initialized,
         handleManualUpload,
         handleDropUpload,
