@@ -1,6 +1,6 @@
 
 import { motion, useReducedMotion } from 'framer-motion';
-import { Download, Folder, Settings } from 'lucide-react';
+import { Folder, Download, Settings } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import i18n from '../../i18n';
 
@@ -40,21 +40,21 @@ export function BottomNavBar({
   isTelevision = false,
 }: BottomNavBarProps) {
   const { t } = useTranslation();
-  const prefersReducedMotion = useReducedMotion();
+  const reducedMotion = useReducedMotion();
 
-  const handleSelect = (tab: MobileTab) => {
+  function selectTab(tab: MobileTab) {
     if (tab === activeTab) return;
 
     setActiveTab(tab);
 
     if (
+      !reducedMotion &&
       typeof navigator !== 'undefined' &&
-      typeof navigator.vibrate === 'function' &&
-      !prefersReducedMotion
+      typeof navigator.vibrate === 'function'
     ) {
       navigator.vibrate(8);
     }
-  };
+  }
 
   return (
     <nav
@@ -65,25 +65,25 @@ export function BottomNavBar({
         isTelevision
           ? 'tv-primary-nav'
           : isAndroid
-            ? 'bottom-[calc(1rem+env(safe-area-inset-bottom,0px))]'
+            ? 'bottom-[calc(5rem+env(safe-area-inset-bottom,0px))]'
             : 'bottom-5',
       ].join(' ')}
     >
       {tabs.map(({ id, labelKey, icon: Icon }) => {
-        const isActive = activeTab === id;
+        const selected = activeTab === id;
 
         return (
           <button
             key={id}
             type="button"
-            onClick={() => handleSelect(id)}
-            aria-current={isActive ? 'page' : undefined}
+            onClick={() => selectTab(id)}
+            aria-current={selected ? 'page' : undefined}
+            aria-pressed={selected}
             aria-label={t(labelKey)}
-            aria-pressed={isActive}
-            data-active={isActive}
+            data-active={selected}
             className="glass-tab"
           >
-            {isActive && (
+            {selected && (
               <motion.span
                 layoutId="cloudplus-tab-selection"
                 className="glass-selection-pill"
@@ -92,7 +92,7 @@ export function BottomNavBar({
                   zIndex: -1,
                 }}
                 transition={
-                  prefersReducedMotion
+                  reducedMotion
                     ? { duration: 0 }
                     : {
                         type: 'spring',
@@ -106,18 +106,15 @@ export function BottomNavBar({
 
             <motion.span
               animate={
-                prefersReducedMotion
+                reducedMotion
                   ? undefined
-                  : {
-                      scale: isActive ? 1.08 : 1,
-                    }
+                  : { scale: selected ? 1.08 : 1 }
               }
               transition={{
                 type: 'spring',
                 stiffness: 400,
                 damping: 24,
               }}
-              className="flex items-center justify-center"
             >
               <Icon
                 className="h-[22px] w-[22px]"
