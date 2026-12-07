@@ -1,3 +1,4 @@
+
 import type { Settings } from '../types/settings';
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -72,4 +73,6 @@ export const DEFAULT_SETTINGS: Settings = {
   androidSubtitleScale: 1,
   androidPlaybackSpeed: 1,
   androidMediaCacheMaxGb: 5,
+
+  telegramStorageDestinations: {},
 };
