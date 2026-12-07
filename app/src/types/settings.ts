@@ -1,3 +1,4 @@
+
 import type { LanguagePreference } from '../i18n/languages';
 
 export type VideoUploadMode = 'file' | 'media';
@@ -31,7 +32,6 @@ export interface Settings {
   supporterPromptLastShownAt: number;
   driveTourSeen: boolean;
   vaultRecoveryDrillCompleted: boolean;
-  /** Vault the completed drill was run against; empty for drills recorded before 4.0. */
   vaultRecoveryDrillVaultId: string;
   webdavPermissionExplained: boolean;
   restPermissionExplained: boolean;
@@ -84,6 +84,9 @@ export interface Settings {
   androidSubtitleScale: number;
   androidPlaybackSpeed: number;
   androidMediaCacheMaxGb: number;
+
+  /** Default upload destination, keyed by the connected Telegram account ID. */
+  telegramStorageDestinations: Record<string, number>;
 }
 
 export type Theme = 'light' | 'dark';
