@@ -9,20 +9,9 @@ export { SearchField, type SearchFieldProps } from './SearchField';
 
 export { Surface, type SurfaceProps } from './Surface';
 
-export {
-  GlassSurface,
-  type GlassSurfaceProps,
-  type GlassIntensity,
-} from './GlassSurface';
-
 export { MenuPanel, MenuItem, type MenuItemProps } from './Menu';
 
-export {
-  Input,
-  Select,
-  Switch,
-  SegmentedControl,
-} from './FormControls';
+export { Input, Select, Switch, SegmentedControl } from './FormControls';
 
 export {
   Badge,
@@ -31,3 +20,9 @@ export {
   Divider,
   Skeleton,
 } from './Feedback';
+
+export {
+  GlassSurface,
+  type GlassSurfaceProps,
+  type GlassIntensity,
+} from './GlassSurface';
